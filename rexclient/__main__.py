@@ -1,10 +1,13 @@
 import argparse
 import asyncio
 import json
+import sys
 import time
 
 from .conn import RexConnection
+from .keys import KeyError_
 from .model import Model
+from .pane import TargetError, read_screen, read_status, resolve_pane, send_keys, send_text, wait_settled
 from .tree import render_model, render_status
 from .watch import snapshot, watch_forever
 
@@ -39,6 +42,60 @@ async def cmd_status_table(args) -> None:
         print("\n".join(render_status(await snapshot(conn))))
     finally:
         await conn.close()
+
+
+async def with_pane(args, action):
+    """Open a connection, find the pane named on the command line, attach to its session
+    (the server requires it), and run `action(conn, pane)`."""
+    conn = await RexConnection.open(args.socket)
+    try:
+        try:
+            pane = await resolve_pane(conn, args.target, args.session)
+        except TargetError as e:
+            sys.exit(f"error: {e}")
+        await conn.call("session.attach", {"session_id": pane.session_id})
+        return await action(conn, pane)
+    finally:
+        await conn.close()
+
+
+async def cmd_send(args) -> None:
+    text = sys.stdin.read() if args.text == "-" else args.text
+
+    async def act(conn, pane):
+        before = await read_status(conn, pane) if args.wait else None
+        await send_text(conn, pane, text)
+        if args.enter:
+            await asyncio.sleep(0.2)  # let the program take the paste before the key
+            await send_keys(conn, pane, ["enter"])
+        if args.wait:
+            state = await wait_settled(conn, pane, before, args.wait)
+            if state is None:
+                sys.exit(f"timed out after {args.wait:g}s without a new status report "
+                         "(does the program in this pane report status?)")
+            print(f"settled: {state}", file=sys.stderr)
+
+    await with_pane(args, act)
+
+
+async def cmd_key(args) -> None:
+    async def act(conn, pane):
+        try:
+            await send_keys(conn, pane, args.keys)
+        except KeyError_ as e:
+            sys.exit(f"error: {e}")
+
+    await with_pane(args, act)
+
+
+async def cmd_screen(args) -> None:
+    async def act(conn, pane):
+        out = await read_screen(conn, pane, args.format, trim=not args.no_trim, unwrap=args.unwrap)
+        if args.lines:
+            out = "\n".join(out.rstrip("\n").split("\n")[-args.lines:])
+        print(out.rstrip("\n") if args.format == "text" else out)
+
+    await with_pane(args, act)
 
 
 async def cmd_watch(args) -> None:
@@ -104,10 +161,30 @@ def main() -> None:
     sub.add_parser("status", help="one line per terminal pane: agent state, app, foreground process")
     sub.add_parser("tree", help="print sessions, windows and panes")
     sub.add_parser("watch", help="print the tree, then reprint it whenever something changes")
+    def pane_args(sp):
+        sp.add_argument("target", help="block ID (or its last 6 characters), or the label of a "
+                                       "session with one terminal; '' means the pane this runs in")
+        sp.add_argument("-s", "--session", help="search for the block only in this session")
+
+    sp = sub.add_parser("send", help="type text into a pane (as one paste)")
+    pane_args(sp)
+    sp.add_argument("text", help="the text, or - to read it from stdin")
+    sp.add_argument("--enter", action="store_true", help="press Enter after the text")
+    sp.add_argument("--wait", type=float, metavar="SECS",
+                    help="then wait up to SECS for the agent's status to settle (done/idle/blocked/error)")
+    sp = sub.add_parser("key", help="press keys in a pane, e.g. enter ctrl+c up shift+tab")
+    pane_args(sp)
+    sp.add_argument("keys", nargs="+")
+    sp = sub.add_parser("screen", help="print what a pane shows")
+    pane_args(sp)
+    sp.add_argument("--format", choices=["text", "html", "vt"], default="text")
+    sp.add_argument("--lines", type=int, metavar="N", help="only the last N lines")
+    sp.add_argument("--no-trim", action="store_true", help="keep trailing spaces")
+    sp.add_argument("--unwrap", action="store_true", help="join lines the terminal wrapped")
     sub.add_parser("demo", help="create a throwaway demo session")
     sub.add_parser("demo-clean", help="destroy demo sessions")
     args = p.parse_args()
-    handlers = {"server": cmd_status, "status": cmd_status_table, "tree": cmd_tree, "watch": cmd_watch, "demo": cmd_demo, "demo-clean": cmd_demo_clean}
+    handlers = {"server": cmd_status, "status": cmd_status_table, "tree": cmd_tree, "watch": cmd_watch, "send": cmd_send, "key": cmd_key, "screen": cmd_screen, "demo": cmd_demo, "demo-clean": cmd_demo_clean}
     try:
         asyncio.run(handlers[args.cmd](args))
     except KeyboardInterrupt:
