@@ -26,12 +26,30 @@ async def attach(conn: RexConnection, model: Model, sid: str) -> None:
     model.set_view(sid, res["view"])
 
 
+async def fill(conn: RexConnection, model: Model, sid: str) -> None:
+    """Fetch current status and foreground process for the session's terminal blocks that
+    have not been fetched yet. Events only report changes, so this is how a block that
+    already has a status when we arrive gets shown."""
+    for bid in model.unfilled(sid):
+        base = {"session_id": sid, "block_id": bid}
+        try:
+            st, seq = await conn.call_seq("block.method", {**base, "method": "program_status", "args": {}})
+        except RexError:
+            continue  # block closed meanwhile, or not a terminal; try again on the next change
+        try:
+            proc = await conn.call("block.method", {**base, "method": "process", "args": {}})
+        except RexError:
+            proc = None  # not available everywhere (the docs say Windows can differ)
+        model.set_block_state(bid, (st or {}).get("records") or [], proc, seq)
+
+
 async def refresh(conn: RexConnection, model: Model, sid: str) -> None:
     """Bring one session's view up to date, attaching first if needed."""
     if sid not in model.attached:
         await attach(conn, model, sid)
     else:
         model.set_view(sid, await conn.call("session.view", {"session_id": sid}))
+    await fill(conn, model, sid)
 
 
 async def sync(conn: RexConnection, model: Model) -> int:
@@ -39,7 +57,8 @@ async def sync(conn: RexConnection, model: Model) -> int:
     it are already in the snapshot and must be skipped."""
     ids = [s["session_id"] for s in (await conn.call("session.list"))["sessions"] or []]
     boot, seq = await conn.call_seq(
-        "session.bootstrap", {"event_scope": "session", "attach_session_ids": ids}
+        # "all" rather than "session": block events carry program status and process changes
+        "session.bootstrap", {"event_scope": "all", "attach_session_ids": ids}
     )
     model.set_sessions(boot["attach_all"]["sessions"] or [])
     for a in boot.get("attached_sessions") or []:
@@ -53,7 +72,19 @@ async def sync(conn: RexConnection, model: Model) -> int:
                 await attach(conn, model, sid)
             except RexError:
                 pass  # destroyed meanwhile; its session_destroyed event will follow
+    for sid in list(model.order):
+        try:
+            await fill(conn, model, sid)
+        except RexError:
+            pass
     return seq
+
+
+async def snapshot(conn: RexConnection) -> Model:
+    """A complete one-off picture of the server, with block status filled in."""
+    model = Model()
+    await sync(conn, model)
+    return model
 
 
 async def run(
@@ -69,7 +100,7 @@ async def run(
     async for msg in conn.stream():
         if msg.get("seq", 0) <= skip_to:
             continue
-        upd = model.apply_event(msg.get("payload") or {})
+        upd = model.apply_event(msg.get("payload") or {}, msg.get("seq"))
         dirty |= upd.changed
         for sid in upd.refresh:
             try:

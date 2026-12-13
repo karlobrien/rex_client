@@ -5,8 +5,8 @@ import time
 
 from .conn import RexConnection
 from .model import Model
-from .tree import fetch_tree, render_model
-from .watch import watch_forever
+from .tree import render_model, render_status
+from .watch import snapshot, watch_forever
 
 
 async def cmd_status(args) -> None:
@@ -28,7 +28,15 @@ async def cmd_status(args) -> None:
 async def cmd_tree(args) -> None:
     conn = await RexConnection.open(args.socket)
     try:
-        print("\n".join(await fetch_tree(conn)))
+        print("\n".join(render_model(await snapshot(conn))))
+    finally:
+        await conn.close()
+
+
+async def cmd_status_table(args) -> None:
+    conn = await RexConnection.open(args.socket)
+    try:
+        print("\n".join(render_status(await snapshot(conn))))
     finally:
         await conn.close()
 
@@ -92,13 +100,14 @@ def main() -> None:
     p = argparse.ArgumentParser(prog="rexclient")
     p.add_argument("--socket", help="path to the server's Unix socket")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("status", help="handshake and print server.status")
+    sub.add_parser("server", help="handshake and print server.status")
+    sub.add_parser("status", help="one line per terminal pane: agent state, app, foreground process")
     sub.add_parser("tree", help="print sessions, windows and panes")
     sub.add_parser("watch", help="print the tree, then reprint it whenever something changes")
     sub.add_parser("demo", help="create a throwaway demo session")
     sub.add_parser("demo-clean", help="destroy demo sessions")
     args = p.parse_args()
-    handlers = {"status": cmd_status, "tree": cmd_tree, "watch": cmd_watch, "demo": cmd_demo, "demo-clean": cmd_demo_clean}
+    handlers = {"server": cmd_status, "status": cmd_status_table, "tree": cmd_tree, "watch": cmd_watch, "demo": cmd_demo, "demo-clean": cmd_demo_clean}
     try:
         asyncio.run(handlers[args.cmd](args))
     except KeyboardInterrupt:

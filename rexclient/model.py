@@ -15,6 +15,33 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+TERMINAL = "com.superlogical.terminal"
+
+# Most urgent first. A pane shows its most urgent record.
+URGENCY = ["blocked", "error", "done", "working", "idle"]
+
+
+def top_record(records: dict[str, dict]) -> dict | None:
+    """The record a pane should show: the most urgent state, ties going to the most
+    recently updated. An unknown state counts as idle, as the protocol asks."""
+    best, best_key = None, None
+    for r in records.values():
+        st = r.get("state") if r.get("state") in URGENCY else "idle"
+        key = (URGENCY.index(st), _neg(r.get("updated_at", "")))
+        if best_key is None or key < best_key:
+            best, best_key = r, key
+    return best
+
+
+def _neg(ts: str) -> tuple:
+    # Sort later timestamps first without parsing: compare as negated code points.
+    return tuple(-ord(c) for c in ts)
+
+
+def blocks_in_view(view: dict) -> list[dict]:
+    return [b for w in view.get("windows") or [] for l in w.get("layers") or []
+            for b in l.get("blocks") or [] if b.get("block_id")]
+
 
 @dataclass
 class Update:
@@ -29,11 +56,19 @@ class Model:
         self.views: dict[str, dict] = {}
         self.attached: set[str] = set()
         self._seen_rev: dict[str, int] = {}    # highest revision seen per session
+        # Per terminal block: reported status records by record id ("" is the root),
+        # the foreground process, and the seq its last fetch covered.
+        self.status: dict[str, dict[str, dict]] = {}
+        self.foreground: dict[str, dict] = {}
+        self.filled: set[str] = set()
+        self._block_seq: dict[str, int] = {}
 
     # -- snapshot ---------------------------------------------------------
     def set_sessions(self, sessions: list[dict]) -> None:
         """Replace the session list (from session.list or a bootstrap)."""
         ids = [s["session_id"] for s in sessions]
+        for sid in [k for k in self.views if k not in set(ids)]:
+            self._drop_view_blocks(sid)  # before the views go, so their blocks are known
         self.order = ids
         self.labels = {s["session_id"]: s.get("label", "") for s in sessions}
         for d in (self.views, self._seen_rev):
@@ -50,16 +85,83 @@ class Model:
         held = self.views.get(session_id)
         if held is not None and rev < int(held.get("revision", 0)):
             return False
+        old_ids = {b["block_id"] for b in blocks_in_view(held)} if held else set()
         self.views[session_id] = view
+        for gone in old_ids - {b["block_id"] for b in blocks_in_view(view)}:
+            self._drop_block(gone)
         self._seen_rev[session_id] = max(self._seen_rev.get(session_id, -1), rev)
         if view.get("label") is not None:
             self.labels[session_id] = view["label"]
         return True
 
+    def _drop_block(self, bid: str) -> None:
+        for d in (self.status, self.foreground, self._block_seq):
+            d.pop(bid, None)
+        self.filled.discard(bid)
+
+    def _drop_view_blocks(self, sid: str) -> None:
+        for b in blocks_in_view(self.views.get(sid) or {}):
+            self._drop_block(b["block_id"])
+
+    # -- per-block status -------------------------------------------------
+    def unfilled(self, session_id: str) -> list[str]:
+        """Terminal blocks of a session whose current status has not been fetched yet."""
+        return [b["block_id"] for b in blocks_in_view(self.views.get(session_id) or {})
+                if b.get("creator_name") == TERMINAL and b["block_id"] not in self.filled]
+
+    def set_block_state(self, block_id: str, records: list[dict], process: dict | None, seq: int) -> None:
+        """Store a fetched snapshot of one block. It covers every event up to `seq`, so
+        events at or below it are skipped later, and it replaces whatever was held."""
+        self.status[block_id] = {r.get("id", ""): r for r in records or []}
+        if process is not None:
+            self.foreground[block_id] = process.get("foreground") or process.get("child") or {}
+        self._block_seq[block_id] = seq
+        self.filled.add(block_id)
+
+    def block_summary(self, block_id: str) -> dict | None:
+        return top_record(self.status.get(block_id) or {})
+
+    def counts(self) -> dict[str, int]:
+        """How many panes show each state (by their most urgent record)."""
+        out: dict[str, int] = {}
+        for bid in self.status:
+            r = self.block_summary(bid)
+            if r:
+                st = r.get("state") if r.get("state") in URGENCY else "idle"
+                out[st] = out.get(st, 0) + 1
+        return out
+
+    def _apply_block_event(self, bid: str, name: str, p: dict, seq: int | None) -> bool:
+        if seq is not None and seq <= self._block_seq.get(bid, -1):
+            return False  # the fetch that filled this block already includes it
+        if name == "program_status_changed":
+            rec = p.get("record")
+            if not isinstance(rec, dict):
+                return False
+            rid = p.get("id") or ""
+            if self.status.setdefault(bid, {}).get(rid) == rec:
+                return False
+            self.status[bid][rid] = rec
+            return True
+        if name == "program_status_removed":
+            held = self.status.get(bid) or {}
+            gone = [i for i in p.get("ids") or [] if i in held]
+            for i in gone:
+                del held[i]
+            return bool(gone)
+        if name == "process_changed":
+            fg = p.get("foreground") or {}
+            if self.foreground.get(bid) == fg:
+                return False
+            self.foreground[bid] = fg
+            return True
+        return False
+
     # -- events -----------------------------------------------------------
-    def apply_event(self, ev: dict) -> Update:
-        """Apply one event payload ({"type": ..., "payload": ...}). Unknown types are
-        skipped, as the protocol asks."""
+    def apply_event(self, ev: dict, seq: int | None = None) -> Update:
+        """Apply one event payload ({"type": ..., "payload": ...}). `seq` is the event's
+        seq on the connection; it lets block events already covered by a fetch be skipped.
+        Unknown types are skipped, as the protocol asks."""
         t, p = ev.get("type"), ev.get("payload") or {}
         u = Update()
 
@@ -76,6 +178,7 @@ class Model:
             sid = p.get("session_id")
             if sid in self.labels:
                 self.order.remove(sid)
+                self._drop_view_blocks(sid)
                 for d in (self.labels, self.views, self._seen_rev):
                     d.pop(sid, None)
                 self.attached.discard(sid)
@@ -99,6 +202,14 @@ class Model:
                 if it == "session_label_changed":
                     if self.labels[sid] != ip.get("label"):
                         self.labels[sid] = ip.get("label", "")
+                        u.changed = True
+                elif it == "block_event":
+                    if ip.get("creator_name", TERMINAL) == TERMINAL and ip.get("block_id"):
+                        u.changed |= self._apply_block_event(
+                            ip["block_id"], ip.get("name", ""), ip.get("payload") or {}, seq)
+                elif it == "block_closed":
+                    if ip.get("block_id") in self.status or ip.get("block_id") in self.foreground:
+                        self._drop_block(ip["block_id"])
                         u.changed = True
                 elif it == "session_view_changed":
                     rev = int(ip.get("revision", 0))
