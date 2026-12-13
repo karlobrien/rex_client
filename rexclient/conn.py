@@ -89,10 +89,10 @@ class RexConnection:
         except ConnectionClosed:
             pass
         finally:
-            rcvd = self._ws.close_rcvd
-            if rcvd is not None:
-                self.close_code, self.close_reason = rcvd.code, rcvd.reason
+            # Signal the close first, so nothing below can stop a consumer from noticing.
             self.events.put_nowait(None)
+            self.close_code = self._ws.close_code
+            self.close_reason = self._ws.close_reason or ""
             for fut in self._pending.values():
                 if not fut.done():
                     fut.set_exception(ConnectionError("control connection closed"))
@@ -109,6 +109,8 @@ class RexConnection:
     async def call_seq(self, method: str, payload: dict | None = None) -> tuple[Any, int]:
         """Like call, but also returns the response's seq: events at or below it are
         already reflected in the result."""
+        if self._reader.done():
+            raise ConnectionError("control connection closed")
         rid = str(next(self._ids))
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
