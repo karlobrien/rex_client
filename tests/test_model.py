@@ -88,3 +88,8 @@ def test_restart_revision_jump_counts_as_newer():
     m.set_sessions([sess(1)])
     m.set_view("session:1", view(5))
     assert m.apply_event(vc("session:1", 1_000_005)).refresh == {"session:1"}
+
+
+def test_backoff_grows_then_caps():
+    from rexclient.watch import backoff
+    assert [backoff(n) for n in range(6)] == [0.5, 1.0, 2.0, 4.0, 5.0, 5.0]

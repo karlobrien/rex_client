@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Callable
+
+from websockets.exceptions import WebSocketException
 
 from .conn import RexConnection, RexError
 from .model import Model
+
+BACKOFF_START = 0.5
+BACKOFF_MAX = 5.0
+
+
+def backoff(attempt: int) -> float:
+    """Seconds to wait before reconnect attempt number `attempt` (0 is the first)."""
+    return min(BACKOFF_START * (2 ** attempt), BACKOFF_MAX)
 
 
 async def attach(conn: RexConnection, model: Model, sid: str) -> None:
@@ -70,3 +81,43 @@ async def run(
         if dirty and conn.events.empty():
             on_change(model)
             dirty = False
+
+
+async def watch_forever(
+    path: str | None,
+    on_change: Callable[[Model], None],
+    on_state: Callable[[str], None],
+    name: str = "rex-client",
+) -> None:
+    """Run until cancelled, reconnecting whenever the connection is lost.
+
+    Each connection starts from a fresh snapshot: events missed while disconnected are
+    gone, and seq starts again at 1. The reconnect token from the last welcome is sent
+    so that the server can keep this client's identity if it still holds it.
+    """
+    token: str | None = None
+    attempt = 0
+    while True:
+        try:
+            conn = await RexConnection.open(path, name=name, reconnect_token=token)
+        except (OSError, WebSocketException, RuntimeError, asyncio.TimeoutError) as e:
+            wait = backoff(attempt)
+            on_state(f"cannot connect ({type(e).__name__}: {e}); retrying in {wait:.1f}s")
+            attempt += 1
+            await asyncio.sleep(wait)
+            continue
+
+        resumed = (conn.welcome.get("client") or {}).get("resumed")
+        if token is not None:
+            on_state(f"reconnected (client {'resumed' if resumed else 'is new'})")
+        token = conn.reconnect_token or token
+        attempt = 0
+        try:
+            await run(conn, Model(), on_change)
+        except (ConnectionError, WebSocketException) as e:
+            on_state(f"connection lost ({type(e).__name__}: {e})")
+        finally:
+            await conn.close()
+        why = f"code={conn.close_code}" + (f", reason={conn.close_reason!r}" if conn.close_reason else "")
+        on_state(f"connection closed ({why}); reconnecting")
+        await asyncio.sleep(backoff(0))
