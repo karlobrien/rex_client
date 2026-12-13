@@ -68,3 +68,18 @@ async def fetch_tree(conn: RexConnection) -> list[str]:
         lines.extend(render_view(s, attached["view"]))
         await conn.call("session.detach", {"session_id": s["session_id"]})
     return lines
+
+
+def render_model(model) -> list[str]:
+    """Text lines for every session a Model holds, in server order."""
+    if not model.order:
+        return ["(no sessions)"]
+    lines: list[str] = []
+    for sid in model.order:
+        s = {"session_id": sid, "label": model.labels.get(sid, "")}
+        view = model.views.get(sid)
+        if view is None:
+            lines.append(f"session {short(sid)}  {s['label']!r}  (loading)")
+        else:
+            lines.extend(render_view(s, view))
+    return lines

@@ -1,9 +1,13 @@
 import argparse
 import asyncio
 import json
+import sys
+import time
 
 from .conn import RexConnection
-from .tree import fetch_tree
+from .model import Model
+from .tree import fetch_tree, render_model
+from .watch import run as run_watch
 
 
 async def cmd_status(args) -> None:
@@ -28,6 +32,24 @@ async def cmd_tree(args) -> None:
         print("\n".join(await fetch_tree(conn)))
     finally:
         await conn.close()
+
+
+async def cmd_watch(args) -> None:
+    conn = await RexConnection.open(args.socket)
+    model = Model()
+
+    def show(m: Model) -> None:
+        print(f"--- {time.strftime('%H:%M:%S')}")
+        print("\n".join(render_model(m)), flush=True)
+
+    try:
+        await run_watch(conn, model, show)
+    except asyncio.CancelledError:
+        pass
+    finally:
+        await conn.close()
+    print(f"connection closed (code={conn.close_code}, reason={conn.close_reason!r})")
+    sys.exit(1)
 
 
 DEMO_LABEL = "rexclient-demo"
@@ -80,10 +102,11 @@ def main() -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="handshake and print server.status")
     sub.add_parser("tree", help="print sessions, windows and panes")
+    sub.add_parser("watch", help="print the tree, then reprint it whenever something changes")
     sub.add_parser("demo", help="create a throwaway demo session")
     sub.add_parser("demo-clean", help="destroy demo sessions")
     args = p.parse_args()
-    handlers = {"status": cmd_status, "tree": cmd_tree, "demo": cmd_demo, "demo-clean": cmd_demo_clean}
+    handlers = {"status": cmd_status, "tree": cmd_tree, "watch": cmd_watch, "demo": cmd_demo, "demo-clean": cmd_demo_clean}
     asyncio.run(handlers[args.cmd](args))
 
 

@@ -16,6 +16,7 @@ import os
 from typing import Any, AsyncIterator
 
 from websockets.asyncio.client import unix_connect
+from websockets.exceptions import ConnectionClosed
 
 API_REVISION = 31
 SUBPROTOCOL = "rex.control.v1"
@@ -41,11 +42,19 @@ class RexConnection:
         self.welcome = welcome
         self._ids = itertools.count(1)
         self._pending: dict[str, asyncio.Future] = {}
-        self.events: asyncio.Queue[dict] = asyncio.Queue()
+        # Events, then a final None when the connection closes.
+        self.events: asyncio.Queue[dict | None] = asyncio.Queue()
+        self.close_code: int | None = None
+        self.close_reason: str = ""
         self._reader = asyncio.create_task(self._read_loop())
 
     @classmethod
-    async def open(cls, path: str | None = None, name: str = "rex-client") -> "RexConnection":
+    async def open(
+        cls,
+        path: str | None = None,
+        name: str = "rex-client",
+        reconnect_token: str | None = None,
+    ) -> "RexConnection":
         ws = await unix_connect(
             path or default_socket(),
             "ws://localhost/api/control",
@@ -56,6 +65,8 @@ class RexConnection:
             "api_revision": API_REVISION,
             "client": {"kind": "other", "platform": "linux", "name": name, "version": "0.1.0"},
         }
+        if reconnect_token:
+            hello["reconnect_token"] = reconnect_token
         await ws.send(json.dumps(hello, separators=(",", ":")))
         welcome = json.loads(await ws.recv())
         if welcome.get("type") != "welcome" or welcome.get("protocol") != SUBPROTOCOL:
@@ -75,14 +86,29 @@ class RexConnection:
                 elif kind == "event":
                     await self.events.put(msg)
                 # unknown message types are skipped, as the protocol asks
+        except ConnectionClosed:
+            pass
         finally:
+            rcvd = self._ws.close_rcvd
+            if rcvd is not None:
+                self.close_code, self.close_reason = rcvd.code, rcvd.reason
+            self.events.put_nowait(None)
             for fut in self._pending.values():
                 if not fut.done():
                     fut.set_exception(ConnectionError("control connection closed"))
             self._pending.clear()
 
+    @property
+    def reconnect_token(self) -> str | None:
+        return (self.welcome.get("client") or {}).get("reconnect_token")
+
     async def call(self, method: str, payload: dict | None = None) -> Any:
         """Call a method; returns its payload. Raises RexError on failure."""
+        return (await self.call_seq(method, payload))[0]
+
+    async def call_seq(self, method: str, payload: dict | None = None) -> tuple[Any, int]:
+        """Like call, but also returns the response's seq: events at or below it are
+        already reflected in the result."""
         rid = str(next(self._ids))
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
@@ -94,11 +120,15 @@ class RexConnection:
         if "error" in msg and msg["error"]:
             e = msg["error"]
             raise RexError(e.get("code", "?"), e.get("message", ""), e.get("status", 0))
-        return msg.get("payload")
+        return msg.get("payload"), int(msg.get("seq", 0))
 
     async def stream(self) -> AsyncIterator[dict]:
+        """Yield events until the connection closes."""
         while True:
-            yield await self.events.get()
+            ev = await self.events.get()
+            if ev is None:
+                return
+            yield ev
 
     async def close(self) -> None:
         await self._ws.close()

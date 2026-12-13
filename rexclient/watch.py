@@ -1,0 +1,72 @@
+"""Keep a Model current from a live control connection."""
+
+from __future__ import annotations
+
+from typing import Callable
+
+from .conn import RexConnection, RexError
+from .model import Model
+
+
+async def attach(conn: RexConnection, model: Model, sid: str) -> None:
+    """Attach to one session; the result carries its current view."""
+    res = await conn.call("session.attach", {"session_id": sid})
+    model.attached.add(sid)
+    model.set_view(sid, res["view"])
+
+
+async def refresh(conn: RexConnection, model: Model, sid: str) -> None:
+    """Bring one session's view up to date, attaching first if needed."""
+    if sid not in model.attached:
+        await attach(conn, model, sid)
+    else:
+        model.set_view(sid, await conn.call("session.view", {"session_id": sid}))
+
+
+async def sync(conn: RexConnection, model: Model) -> int:
+    """Take a full snapshot into `model`. Returns the seq it covers: events at or below
+    it are already in the snapshot and must be skipped."""
+    ids = [s["session_id"] for s in (await conn.call("session.list"))["sessions"] or []]
+    boot, seq = await conn.call_seq(
+        "session.bootstrap", {"event_scope": "session", "attach_session_ids": ids}
+    )
+    model.set_sessions(boot["attach_all"]["sessions"] or [])
+    for a in boot.get("attached_sessions") or []:
+        sid = a["session"]["session_id"]
+        model.attached.add(sid)
+        model.set_view(sid, a["view"])
+    # A session created between list and bootstrap is listed but not attached.
+    for sid in list(model.order):
+        if sid not in model.attached:
+            try:
+                await attach(conn, model, sid)
+            except RexError:
+                pass  # destroyed meanwhile; its session_destroyed event will follow
+    return seq
+
+
+async def run(
+    conn: RexConnection,
+    model: Model,
+    on_change: Callable[[Model], None],
+) -> None:
+    """Sync, then apply events until the connection closes. Calls `on_change` after the
+    initial snapshot and then once per burst of changes."""
+    skip_to = await sync(conn, model)
+    on_change(model)
+    dirty = False
+    async for msg in conn.stream():
+        if msg.get("seq", 0) <= skip_to:
+            continue
+        upd = model.apply_event(msg.get("payload") or {})
+        dirty |= upd.changed
+        for sid in upd.refresh:
+            try:
+                await refresh(conn, model, sid)
+                dirty = True
+            except RexError:
+                pass  # session went away before we could look; its destroy event follows
+        # Print once per burst, not once per event.
+        if dirty and conn.events.empty():
+            on_change(model)
+            dirty = False
