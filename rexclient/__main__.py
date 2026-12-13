@@ -4,6 +4,8 @@ import json
 import sys
 import time
 
+from . import notify
+from .model import URGENCY
 from . import (KeyError_, Notice, RexConnection, TargetError, WaitTimeout, create_demo,
                destroy_demos, follow, open_pane, read_screen, render_model, render_status,
                send_keys, send_prompt, snapshot)
@@ -97,6 +99,15 @@ async def cmd_watch(args) -> None:
             print("\n".join(render_model(item)), flush=True)
 
 
+async def cmd_notify(args) -> None:
+    on = [x for x in args.on.split(",") if x]
+    bad = set(on) - set(URGENCY)
+    if bad:
+        sys.exit(f"error: unknown state {', '.join(sorted(bad))} (choose from {', '.join(URGENCY)})")
+    await notify.run(args.socket, on, desktop=not args.no_desktop,
+                     out=lambda m: print(f"{time.strftime('%H:%M:%S')} {m}", flush=True))
+
+
 async def cmd_demo(args) -> None:
     conn = await RexConnection.open(args.socket)
     try:
@@ -142,10 +153,14 @@ def main() -> None:
     sp.add_argument("--lines", type=int, metavar="N", help="only the last N lines")
     sp.add_argument("--no-trim", action="store_true", help="keep trailing spaces")
     sp.add_argument("--unwrap", action="store_true", help="join lines the terminal wrapped")
+    sp = sub.add_parser("notify", help="desktop notification when an agent is blocked, errors or finishes")
+    sp.add_argument("--on", default=",".join(notify.DEFAULT_ON), metavar="STATES",
+                    help="comma-separated states to notify on (default: %(default)s)")
+    sp.add_argument("--no-desktop", action="store_true", help="only print, no notify-send")
     sub.add_parser("demo", help="create a throwaway demo session")
     sub.add_parser("demo-clean", help="destroy demo sessions")
     args = p.parse_args()
-    handlers = {"server": cmd_status, "status": cmd_status_table, "tree": cmd_tree, "watch": cmd_watch, "send": cmd_send, "key": cmd_key, "screen": cmd_screen, "demo": cmd_demo, "demo-clean": cmd_demo_clean}
+    handlers = {"server": cmd_status, "status": cmd_status_table, "tree": cmd_tree, "watch": cmd_watch, "notify": cmd_notify, "send": cmd_send, "key": cmd_key, "screen": cmd_screen, "demo": cmd_demo, "demo-clean": cmd_demo_clean}
     try:
         asyncio.run(handlers[args.cmd](args))
     except KeyboardInterrupt:
