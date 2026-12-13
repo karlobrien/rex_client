@@ -157,9 +157,13 @@ def main() -> None:
     sp.add_argument("--on", default=",".join(notify.DEFAULT_ON), metavar="STATES",
                     help="comma-separated states to notify on (default: %(default)s)")
     sp.add_argument("--no-desktop", action="store_true", help="only print, no notify-send")
+    sub.add_parser("tui", help="interactive dashboard of all agent panes")
     sub.add_parser("demo", help="create a throwaway demo session")
     sub.add_parser("demo-clean", help="destroy demo sessions")
     args = p.parse_args()
+    if args.cmd == "tui":  # Textual runs its own event loop
+        from .tui import run
+        return run(args.socket)
     handlers = {"server": cmd_status, "status": cmd_status_table, "tree": cmd_tree, "watch": cmd_watch, "notify": cmd_notify, "send": cmd_send, "key": cmd_key, "screen": cmd_screen, "demo": cmd_demo, "demo-clean": cmd_demo_clean}
     try:
         asyncio.run(handlers[args.cmd](args))

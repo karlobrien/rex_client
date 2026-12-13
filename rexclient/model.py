@@ -218,3 +218,26 @@ class Model:
                         u.refresh.add(sid)
 
         return u
+
+
+@dataclass(frozen=True)
+class PaneInfo:
+    session_id: str
+    session: str      # session label, or short id
+    window: str       # "1:main"
+    block_id: str
+    label: str
+
+
+def terminal_panes(model: Model) -> list[PaneInfo]:
+    """Every terminal pane the model knows, in session, window and layout order."""
+    out = []
+    for sid in model.order:
+        view = model.views.get(sid) or {}
+        for wi, w in enumerate(view.get("windows") or [], 1):
+            for l in w.get("layers") or []:
+                for b in l.get("blocks") or []:
+                    if b.get("block_id") and b.get("creator_name") == TERMINAL:
+                        out.append(PaneInfo(sid, model.labels.get(sid) or sid[-6:],
+                                            f"{wi}:{w.get('label', '')}", b["block_id"], b.get("label", "")))
+    return out
