@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Callable
+from dataclasses import dataclass
+from typing import AsyncIterator
 
 from websockets.exceptions import WebSocketException
 
@@ -87,15 +88,11 @@ async def snapshot(conn: RexConnection) -> Model:
     return model
 
 
-async def run(
-    conn: RexConnection,
-    model: Model,
-    on_change: Callable[[Model], None],
-) -> None:
-    """Sync, then apply events until the connection closes. Calls `on_change` after the
-    initial snapshot and then once per burst of changes."""
+async def changes(conn: RexConnection, model: Model) -> AsyncIterator[Model]:
+    """Sync `model`, then apply events until the connection closes. Yields the model after
+    the initial snapshot and then once per burst of changes (the same object each time)."""
     skip_to = await sync(conn, model)
-    on_change(model)
+    yield model
     dirty = False
     async for msg in conn.stream():
         if msg.get("seq", 0) <= skip_to:
@@ -108,23 +105,27 @@ async def run(
                 dirty = True
             except RexError:
                 pass  # session went away before we could look; its destroy event follows
-        # Print once per burst, not once per event.
+        # Report once per burst, not once per event.
         if dirty and conn.events.empty():
-            on_change(model)
+            yield model
             dirty = False
 
 
-async def watch_forever(
-    path: str | None,
-    on_change: Callable[[Model], None],
-    on_state: Callable[[str], None],
-    name: str = "rex-client",
-) -> None:
-    """Run until cancelled, reconnecting whenever the connection is lost.
+@dataclass
+class Notice:
+    """A change in the connection itself, as opposed to the data: connecting, losing it."""
+    text: str
 
-    Each connection starts from a fresh snapshot: events missed while disconnected are
-    gone, and seq starts again at 1. The reconnect token from the last welcome is sent
-    so that the server can keep this client's identity if it still holds it.
+
+async def follow(
+    path: str | None = None, name: str = "rex-client"
+) -> AsyncIterator[Model | Notice]:
+    """Run until cancelled, reconnecting whenever the connection is lost. Yields a Model
+    whenever something changed and a Notice when the connection state does.
+
+    Each connection starts from a fresh Model and snapshot: events missed while
+    disconnected are gone, and seq starts again at 1. The reconnect token from the last
+    welcome is sent so that the server can keep this client's identity if it still holds it.
     """
     token: str | None = None
     attempt = 0
@@ -133,22 +134,23 @@ async def watch_forever(
             conn = await RexConnection.open(path, name=name, reconnect_token=token)
         except (OSError, WebSocketException, RuntimeError, asyncio.TimeoutError) as e:
             wait = backoff(attempt)
-            on_state(f"cannot connect ({type(e).__name__}: {e}); retrying in {wait:.1f}s")
+            yield Notice(f"cannot connect ({type(e).__name__}: {e}); retrying in {wait:.1f}s")
             attempt += 1
             await asyncio.sleep(wait)
             continue
 
         resumed = (conn.welcome.get("client") or {}).get("resumed")
         if token is not None:
-            on_state(f"reconnected (client {'resumed' if resumed else 'is new'})")
+            yield Notice(f"reconnected (client {'resumed' if resumed else 'is new'})")
         token = conn.reconnect_token or token
         attempt = 0
         try:
-            await run(conn, Model(), on_change)
+            async for model in changes(conn, Model()):
+                yield model
         except (ConnectionError, WebSocketException) as e:
-            on_state(f"connection lost ({type(e).__name__}: {e})")
+            yield Notice(f"connection lost ({type(e).__name__}: {e})")
         finally:
             await conn.close()
         why = f"code={conn.close_code}" + (f", reason={conn.close_reason!r}" if conn.close_reason else "")
-        on_state(f"connection closed ({why}); reconnecting")
+        yield Notice(f"connection closed ({why}); reconnecting")
         await asyncio.sleep(backoff(0))

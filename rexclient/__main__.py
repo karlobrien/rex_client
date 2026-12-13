@@ -4,12 +4,9 @@ import json
 import sys
 import time
 
-from .conn import RexConnection
-from .keys import KeyError_
-from .model import Model
-from .pane import TargetError, read_screen, read_status, resolve_pane, send_keys, send_text, wait_settled
-from .tree import render_model, render_status
-from .watch import snapshot, watch_forever
+from . import (KeyError_, Notice, RexConnection, TargetError, WaitTimeout, create_demo,
+               destroy_demos, follow, open_pane, read_screen, render_model, render_status,
+               send_keys, send_prompt, snapshot)
 
 
 async def cmd_status(args) -> None:
@@ -45,16 +42,15 @@ async def cmd_status_table(args) -> None:
 
 
 async def with_pane(args, action):
-    """Open a connection, find the pane named on the command line, attach to its session
-    (the server requires it), and run `action(conn, pane)`."""
+    """Open a connection, find the pane named on the command line, and run
+    `action(conn, pane)`. Turns library errors into a one-line exit."""
     conn = await RexConnection.open(args.socket)
     try:
         try:
-            pane = await resolve_pane(conn, args.target, args.session)
-        except TargetError as e:
+            pane = await open_pane(conn, args.target, args.session)
+            return await action(conn, pane)
+        except (TargetError, KeyError_) as e:
             sys.exit(f"error: {e}")
-        await conn.call("session.attach", {"session_id": pane.session_id})
-        return await action(conn, pane)
     finally:
         await conn.close()
 
@@ -63,16 +59,12 @@ async def cmd_send(args) -> None:
     text = sys.stdin.read() if args.text == "-" else args.text
 
     async def act(conn, pane):
-        before = await read_status(conn, pane) if args.wait else None
-        await send_text(conn, pane, text)
-        if args.enter:
-            await asyncio.sleep(0.2)  # let the program take the paste before the key
-            await send_keys(conn, pane, ["enter"])
-        if args.wait:
-            state = await wait_settled(conn, pane, before, args.wait)
-            if state is None:
-                sys.exit(f"timed out after {args.wait:g}s without a new status report "
-                         "(does the program in this pane report status?)")
+        try:
+            state = await send_prompt(conn, pane, text, args.enter, args.wait)
+        except WaitTimeout:
+            sys.exit(f"timed out after {args.wait:g}s without a new status report "
+                     "(does the program in this pane report status?)")
+        if state:
             print(f"settled: {state}", file=sys.stderr)
 
     await with_pane(args, act)
@@ -80,10 +72,7 @@ async def cmd_send(args) -> None:
 
 async def cmd_key(args) -> None:
     async def act(conn, pane):
-        try:
-            await send_keys(conn, pane, args.keys)
-        except KeyError_ as e:
-            sys.exit(f"error: {e}")
+        await send_keys(conn, pane, args.keys)
 
     await with_pane(args, act)
 
@@ -99,56 +88,28 @@ async def cmd_screen(args) -> None:
 
 
 async def cmd_watch(args) -> None:
-    def show(m: Model) -> None:
-        print(f"--- {time.strftime('%H:%M:%S')}")
-        print("\n".join(render_model(m)), flush=True)
-
-    def state(msg: str) -> None:
-        print(f"# {time.strftime('%H:%M:%S')} {msg}", flush=True)
-
-    await watch_forever(args.socket, show, state)
-
-
-DEMO_LABEL = "rexclient-demo"
+    async for item in follow(args.socket):
+        stamp = time.strftime("%H:%M:%S")
+        if isinstance(item, Notice):
+            print(f"# {stamp} {item.text}", flush=True)
+        else:
+            print(f"--- {stamp}")
+            print("\n".join(render_model(item)), flush=True)
 
 
 async def cmd_demo(args) -> None:
-    """Create a throwaway session: one window, a split, and a stacked second pane."""
     conn = await RexConnection.open(args.socket)
     try:
-        sh = "com.superlogical.terminal.shell"
-        layout = {
-            "split": {
-                "direction": "horizontal",
-                "ratio": 0.6,
-                "before": {"block": {"flavor": sh, "label": "editor"}},
-                "after": {
-                    "split": {
-                        "direction": "vertical",
-                        "before": {"block": {"flavor": sh, "label": "tests"}},
-                        "after": {"block": {"flavor": sh, "label": "logs"}},
-                    }
-                },
-            }
-        }
-        r = await conn.call(
-            "session.create",
-            {"label": DEMO_LABEL, "initial_windows": [{"window_label": "main", "layout": layout}]},
-        )
-        print("created", r["session_id"])
+        print("created", await create_demo(conn))
     finally:
         await conn.close()
 
 
 async def cmd_demo_clean(args) -> None:
-    """Destroy every session labelled with the demo label, and nothing else."""
     conn = await RexConnection.open(args.socket)
     try:
-        for s in (await conn.call("session.list"))["sessions"] or []:
-            if s.get("label") == DEMO_LABEL:
-                await conn.call("session.attach", {"session_id": s["session_id"]})
-                await conn.call("session.destroy", {"session_id": s["session_id"]})
-                print("destroyed", s["session_id"])
+        for sid in await destroy_demos(conn):
+            print("destroyed", sid)
     finally:
         await conn.close()
 
@@ -191,4 +152,5 @@ def main() -> None:
         pass
 
 
-main()
+if __name__ == "__main__":
+    main()
