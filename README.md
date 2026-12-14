@@ -88,3 +88,7 @@ uv run pytest
 ```
 
 The tests run without a server, using fake connections and Textual's headless mode.
+
+## License
+
+[MIT](LICENSE)

@@ -2,6 +2,8 @@
 name = "rex-client"
 version = "0.1.0"
 requires-python = ">=3.14"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "textual>=8.2.8",
     "websockets>=17.4",
