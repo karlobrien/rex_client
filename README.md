@@ -50,6 +50,23 @@ one terminal.
 Enter presses Enter. `F2` sends Ctrl+C, `F3` Esc, `F4` Shift+Tab, `F1` returns to the
 table and `Ctrl+Q` quits.
 
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | Unexpected error (a bug) |
+| 2 | Usage error: bad arguments, an unknown `notify --on` state, or conflicting options |
+| 3 | Cannot reach the server, or the connection dropped |
+| 4 | `--host`: ssh could not open the tunnel |
+| 5 | No pane or session matches the name, or it matches more than one |
+| 6 | Unknown key or modifier name |
+| 7 | The server refused a request |
+| 8 | `send --wait` timed out with no new status report |
+
+Errors print `error: <reason>` on stderr. `watch`, `notify` and `tui` keep retrying when
+the server is unreachable instead of exiting with 3.
+
 ## Remote servers
 
 `--host [USER@]HOST` reaches a Rex server on another machine over SSH. The client runs
@@ -101,7 +118,7 @@ passes that on.
 - A connected client has full control of the server. The server has no read-only mode that
   I found, so `watch`, `status` and `notify` are read-only only because they never send input.
 - `send --wait` polls for a new status report, so it only works with programs that report
-  status. Exit codes are all 1.
+  status.
 
 ## Tests
 

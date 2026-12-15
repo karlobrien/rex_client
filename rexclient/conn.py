@@ -71,7 +71,7 @@ class RexConnection:
         welcome = json.loads(await ws.recv())
         if welcome.get("type") != "welcome" or welcome.get("protocol") != SUBPROTOCOL:
             await ws.close()
-            raise RuntimeError(f"unexpected first message: {welcome!r}")
+            raise ConnectionError(f"unexpected first message: {welcome!r}")
         return cls(ws, welcome)
 
     async def _read_loop(self) -> None:

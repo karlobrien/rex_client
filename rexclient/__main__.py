@@ -1,15 +1,23 @@
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 
 from . import notify
-from .tunnel import TunnelError, ssh_tunnel
+from .conn import default_socket
+from .exitcodes import Exit, classify
+from .tunnel import ssh_tunnel
 from .model import URGENCY
-from . import (KeyError_, Notice, RexConnection, TargetError, WaitTimeout, create_demo,
+from . import (Notice, RexConnection, WaitTimeout, create_demo,
                destroy_demos, follow, open_pane, read_screen, render_model, render_status,
                send_keys, send_prompt, snapshot)
+
+
+def fail(code: Exit, message: str) -> None:
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(int(code))
 
 
 async def cmd_status(args) -> None:
@@ -46,14 +54,11 @@ async def cmd_status_table(args) -> None:
 
 async def with_pane(args, action):
     """Open a connection, find the pane named on the command line, and run
-    `action(conn, pane)`. Turns library errors into a one-line exit."""
+    `action(conn, pane)`. Library errors propagate to main(), which turns them into exit codes."""
     conn = await RexConnection.open(args.socket)
     try:
-        try:
-            pane = await open_pane(conn, args.target, args.session)
-            return await action(conn, pane)
-        except (TargetError, KeyError_) as e:
-            sys.exit(f"error: {e}")
+        pane = await open_pane(conn, args.target, args.session)
+        return await action(conn, pane)
     finally:
         await conn.close()
 
@@ -65,8 +70,8 @@ async def cmd_send(args) -> None:
         try:
             state = await send_prompt(conn, pane, text, args.enter, args.wait)
         except WaitTimeout:
-            sys.exit(f"timed out after {args.wait:g}s without a new status report "
-                     "(does the program in this pane report status?)")
+            fail(Exit.TIMEOUT, f"timed out after {args.wait:g}s without a new status report "
+                               "(does the program in this pane report status?)")
         if state:
             print(f"settled: {state}", file=sys.stderr)
 
@@ -104,7 +109,7 @@ async def cmd_notify(args) -> None:
     on = [x for x in args.on.split(",") if x]
     bad = set(on) - set(URGENCY)
     if bad:
-        sys.exit(f"error: unknown state {', '.join(sorted(bad))} (choose from {', '.join(URGENCY)})")
+        fail(Exit.USAGE, f"unknown state {', '.join(sorted(bad))} (choose from {', '.join(URGENCY)})")
     await notify.run(args.socket, on, desktop=not args.no_desktop,
                      out=lambda m: print(f"{time.strftime('%H:%M:%S')} {m}", flush=True))
 
@@ -173,14 +178,23 @@ def main() -> None:
         p.error("use --host or --socket, not both")
     if (args.remote_socket or args.ssh_option) and not args.host:
         p.error("--remote-socket and --ssh-option need --host")
-    if not args.host:
-        return dispatch(args)
     try:
-        with ssh_tunnel(args.host, args.remote_socket, args.ssh_option) as local:
-            args.socket = local
+        if args.host:
+            with ssh_tunnel(args.host, args.remote_socket, args.ssh_option) as local:
+                args.socket = local
+                dispatch(args)
+        else:
             dispatch(args)
-    except TunnelError as e:
-        sys.exit(f"error: {e}")
+    except BrokenPipeError:  # e.g. piped into `head`
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except Exception as e:
+        code = classify(e)
+        if code is None:
+            raise
+        msg = str(e) or type(e).__name__
+        if code is Exit.NO_SERVER:
+            msg = f"cannot reach the server at {args.socket or default_socket()}: {msg}"
+        fail(code, msg)
 
 
 def dispatch(args) -> None:
