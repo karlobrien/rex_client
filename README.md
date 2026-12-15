@@ -12,9 +12,10 @@ are built on the same library.
 
 ## What it needs
 
-- A running Rex server on the same machine, reachable on its Unix socket
+- A running Rex server, reachable on its Unix socket
   (`/run/user/<uid>/rex/server.sock`, or the `unix://` address in `REX_SERVER`).
-  `rex server status` shows whether one is running.
+  `rex server status` shows whether one is running. For a server on another machine,
+  see [Remote servers](#remote-servers).
 - Python 3.14 or newer and [uv](https://docs.astral.sh/uv/).
 - `notify-send` for desktop notifications (optional).
 
@@ -49,6 +50,26 @@ one terminal.
 Enter presses Enter. `F2` sends Ctrl+C, `F3` Esc, `F4` Shift+Tab, `F1` returns to the
 table and `Ctrl+Q` quits.
 
+## Remote servers
+
+`--host [USER@]HOST` reaches a Rex server on another machine over SSH. The client runs
+`ssh -N -L` to forward the remote server's socket to a temporary local one, runs the
+command against it, and closes the tunnel when the command ends.
+
+```
+uv run python -m rexclient --host me@homeserver tui
+```
+
+- The host needs `sshd` and a running Rex server. SSH does the login and encryption, so
+  the server needs no `--allow-anonymous`.
+- It uses your normal ssh keys and config, and never asks for a password: set up key
+  login first (`ssh me@homeserver` should work without a prompt).
+- The remote socket defaults to `/run/user/<uid>/rex/server.sock` for the SSH user. For a
+  shared server, pass `--remote-socket /run/rex/server.sock`.
+- `--ssh-option OPT` (repeatable) passes `-o OPT` to ssh, e.g.
+  `--ssh-option IdentityFile=~/.ssh/other_key`.
+- `--host` can't be combined with `--socket`.
+
 ## How it's built
 
 ```
@@ -58,6 +79,7 @@ actions      actions.py  pane.py  keys.py     (do things to a pane)
 sync         watch.py                         (snapshot, events, reconnect)
 state        model.py                         (pure, no I/O)
 transport    conn.py                          (WebSocket, handshake, requests)
+             tunnel.py                        (ssh socket forwarding for --host)
 ```
 
 A front end imports from the package (`from rexclient import follow, open_pane,
@@ -75,7 +97,7 @@ passes that on.
 - The screen preview is a text snapshot polled once a second. It has no colors or cursor,
   and it isn't a live terminal view. Streaming the terminal needs the data WebSocket and
   a terminal emulator, which this doesn't have yet.
-- Unix socket only. No remote or Tailscale connections.
+- Remote servers work through SSH only (`--host`). No direct TCP or Tailscale connections.
 - A connected client has full control of the server. The server has no read-only mode that
   I found, so `watch`, `status` and `notify` are read-only only because they never send input.
 - `send --wait` polls for a new status report, so it only works with programs that report

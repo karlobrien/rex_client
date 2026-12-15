@@ -5,6 +5,7 @@ import sys
 import time
 
 from . import notify
+from .tunnel import TunnelError, ssh_tunnel
 from .model import URGENCY
 from . import (KeyError_, Notice, RexConnection, TargetError, WaitTimeout, create_demo,
                destroy_demos, follow, open_pane, read_screen, render_model, render_status,
@@ -128,6 +129,13 @@ async def cmd_demo_clean(args) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(prog="rexclient")
     p.add_argument("--socket", help="path to the server's Unix socket")
+    p.add_argument("--host", metavar="[USER@]HOST",
+                   help="reach a Rex server on another machine by forwarding its socket over ssh")
+    p.add_argument("--remote-socket", metavar="PATH",
+                   help="with --host: the server's socket on that machine "
+                        "(default: /run/user/<uid>/rex/server.sock)")
+    p.add_argument("--ssh-option", action="append", default=[], metavar="OPT",
+                   help="with --host: pass -o OPT to ssh (repeatable), e.g. IdentityFile=~/.ssh/key")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("server", help="handshake and print server.status")
     sub.add_parser("status", help="one line per terminal pane: agent state, app, foreground process")
@@ -161,6 +169,21 @@ def main() -> None:
     sub.add_parser("demo", help="create a throwaway demo session")
     sub.add_parser("demo-clean", help="destroy demo sessions")
     args = p.parse_args()
+    if args.host and args.socket:
+        p.error("use --host or --socket, not both")
+    if (args.remote_socket or args.ssh_option) and not args.host:
+        p.error("--remote-socket and --ssh-option need --host")
+    if not args.host:
+        return dispatch(args)
+    try:
+        with ssh_tunnel(args.host, args.remote_socket, args.ssh_option) as local:
+            args.socket = local
+            dispatch(args)
+    except TunnelError as e:
+        sys.exit(f"error: {e}")
+
+
+def dispatch(args) -> None:
     if args.cmd == "tui":  # Textual runs its own event loop
         from .tui import run
         return run(args.socket)
