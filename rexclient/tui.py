@@ -10,14 +10,14 @@ from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
-from textual.widgets import DataTable, Footer, Header, Input, Static
+from textual.widgets import Button, DataTable, Footer, Header, Input, Static
 
 from .conn import RexConnection, RexError
 from .keys import KeyError_
 from .model import Model, PaneInfo, terminal_panes
 from .notify import Notifier
 from .pane import Pane, read_screen, send_keys
-from .actions import send_prompt
+from .actions import new_pane, new_session, send_prompt
 from .tree import foreground_name, state_label, summary_line, clip
 from .watch import Notice, follow
 
@@ -46,10 +46,14 @@ class RexTui(App):
     #right { width: 4fr; }
     #title { height: 1; padding: 0 1; background: $boost; }
     #screen { height: 1fr; border: round $primary; padding: 0 1; overflow: hidden; }
+    #bar { height: 3; }
+    #cmd { width: 1fr; }
+    #new { width: 14; min-width: 14; }
     #conn { height: 1; padding: 0 1; color: $text-muted; }
     """
     BINDINGS = [
         ("ctrl+q", "quit", "Quit"),
+        ("ctrl+n", "new_pane", "New pane"),
         ("f1", "focus_panes", "Panes"),
         ("f2", "key('ctrl+c')", "Ctrl+C"),
         ("f3", "key('escape')", "Esc"),
@@ -68,6 +72,7 @@ class RexTui(App):
         self._attached: set[str] = set()
         self._keys: list[str] = []
         self._notifier = Notifier() if alerts else None
+        self._select: str | None = None  # a block to move the cursor to once it appears
 
     # -- layout --------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -77,7 +82,9 @@ class RexTui(App):
             with Vertical(id="right"):
                 yield Static("no pane selected", id="title")
                 yield Static("", id="screen")
-        yield Input(placeholder="type to the selected pane, Enter sends; empty Enter presses Enter", id="cmd")
+        with Horizontal(id="bar"):
+            yield Input(placeholder="type to the selected pane, Enter sends; empty Enter presses Enter", id="cmd")
+            yield Button("+ New pane", id="new", tooltip="Split the selected pane (Ctrl+N)")
         yield Static("connecting…", id="conn")
         yield Footer()
 
@@ -117,7 +124,10 @@ class RexTui(App):
         t.clear()
         for p in panes:
             t.add_row(*pane_cells(self.model, p), key=p.block_id)
-        if keep and any(p.block_id == keep.block_id for p in panes):
+        if self._select and any(p.block_id == self._select for p in panes):
+            t.move_cursor(row=t.get_row_index(self._select))
+            self._select = None
+        elif keep and any(p.block_id == keep.block_id for p in panes):
             t.move_cursor(row=t.get_row_index(keep.block_id))
         self.sub_title = summary_line(self.model)
         self.show_title()
@@ -188,6 +198,26 @@ class RexTui(App):
     def on_input_submitted(self, ev: Input.Submitted) -> None:
         self.act("send", text=ev.value or None)
         ev.input.value = ""
+
+    @work(group="act", exclusive=True)
+    async def action_new_pane(self) -> None:
+        """Split the selected pane, or start a session with one shell if there are no panes."""
+        p = self.selected()
+        try:
+            conn = await self.conn()
+            if p:
+                self._select = await new_pane(conn, p.session_id, p.block_id)
+            else:
+                _, self._select = await new_session(conn)
+        except (RexError, ConnectionError, OSError) as e:
+            self.fail(e)
+            return
+        self.notify("pane created" if p else "session created with one pane")
+
+    def on_button_pressed(self, ev: Button.Pressed) -> None:
+        if ev.button.id == "new":
+            self.action_new_pane()
+            self.action_focus_panes()
 
     def action_key(self, spec: str) -> None:
         self.act("key", keys=[spec])

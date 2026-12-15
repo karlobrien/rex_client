@@ -4,7 +4,8 @@ Layers, bottom to top: conn (transport), model (state), watch (keeping state cur
 pane/keys/actions (doing things), tree (turning state into text).
 """
 
-from .actions import WaitTimeout, create_demo, destroy_demos, open_pane, send_prompt
+from .actions import (WaitTimeout, create_demo, destroy_demos, new_pane, new_session, open_pane,
+                      send_prompt)
 from .conn import RexConnection, RexError
 from .keys import KeyError_, parse_key
 from .model import Model
@@ -14,7 +15,8 @@ from .watch import Notice, follow, snapshot
 
 __all__ = [
     "KeyError_", "Model", "Notice", "Pane", "RexConnection", "RexError", "TargetError",
-    "WaitTimeout", "create_demo", "destroy_demos", "follow", "open_pane", "parse_key",
+    "WaitTimeout", "create_demo", "destroy_demos", "follow", "new_pane", "new_session", "open_pane",
+    "parse_key",
     "read_screen", "read_status", "render_model", "render_status", "resolve_pane",
     "send_keys", "send_prompt", "send_text", "snapshot", "summary_line",
 ]

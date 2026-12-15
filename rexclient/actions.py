@@ -9,6 +9,7 @@ from .conn import RexConnection
 from .pane import Pane, read_status, resolve_pane, send_keys, send_text, wait_settled
 
 DEMO_LABEL = "rexclient-demo"
+SHELL = "com.superlogical.terminal.shell"
 
 
 class WaitTimeout(Exception):
@@ -39,6 +40,31 @@ async def send_prompt(conn: RexConnection, pane: Pane, text: str, enter: bool = 
     if state is None:
         raise WaitTimeout(f"no new status report within {wait:g}s")
     return state
+
+
+def _shell(label: str | None) -> dict:
+    return {"block": {"flavor": SHELL, **({"label": label} if label else {})}}
+
+
+async def new_pane(conn: RexConnection, session_id: str, anchor_block_id: str,
+                   label: str | None = None) -> str:
+    """Open a new shell to the right of an existing pane. Attaches to the session first.
+    Returns the new block's ID. Raises RexError if the server refuses (for example at a
+    block limit)."""
+    await conn.call("session.attach", {"session_id": session_id})
+    r = await conn.call("session.new_split", {
+        "session_id": session_id, "anchor_id": anchor_block_id,
+        "direction": "horizontal", "side": "after", "layout": _shell(label)})
+    return r["block_ids"][0]
+
+
+async def new_session(conn: RexConnection, label: str | None = None) -> tuple[str, str]:
+    """Create a session with one window holding one shell. Returns (session_id, block_id)."""
+    payload = {"initial_windows": [{"window_label": "main", "layout": _shell(None)}]}
+    if label:
+        payload["label"] = label
+    r = await conn.call("session.create", payload)
+    return r["session_id"], r["initial_windows"][0]["block_ids"][0]
 
 
 async def create_demo(conn: RexConnection) -> str:

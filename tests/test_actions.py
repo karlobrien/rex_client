@@ -39,3 +39,30 @@ def test_send_prompt_raises_when_status_never_settles(monkeypatch):
     monkeypatch.setattr("rexclient.actions.wait_settled", never)
     with pytest.raises(WaitTimeout):
         run(send_prompt(FakeConn(), Pane("s", "b"), "hi", wait=1))
+
+
+def test_new_pane_attaches_then_splits_to_the_right():
+    from rexclient import new_pane
+
+    class C(FakeConn):
+        async def call(self, method, payload=None):
+            self.calls.append((method, payload))
+            return {"block_ids": ["block:n1"]} if method == "session.new_split" else {}
+    conn = C()
+    assert run(new_pane(conn, "session:S", "block:a", label="logs")) == "block:n1"
+    assert [m for m, _ in conn.calls] == ["session.attach", "session.new_split"]
+    sent = conn.calls[1][1]
+    assert sent["anchor_id"] == "block:a" and sent["side"] == "after"
+    assert sent["layout"]["block"]["label"] == "logs"
+
+
+def test_new_session_returns_session_and_first_block():
+    from rexclient import new_session
+
+    class C(FakeConn):
+        async def call(self, method, payload=None):
+            self.calls.append((method, payload))
+            return {"session_id": "session:N", "initial_windows": [{"block_ids": ["block:n1"]}]}
+    conn = C()
+    assert run(new_session(conn, "work")) == ("session:N", "block:n1")
+    assert conn.calls[0][1]["label"] == "work"

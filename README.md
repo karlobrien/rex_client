@@ -35,7 +35,7 @@ Run each as `uv run python -m rexclient <command>`.
 | `tree` | Sessions, windows, layout and panes |
 | `watch` | Print the tree, then again whenever something changes; reconnects on its own |
 | `notify` | Desktop notification when an agent is blocked, errors or finishes (`--on`, `--no-desktop`) |
-| `tui` | Interactive dashboard: pane table, selected pane's screen, a line to type into it |
+| `tui` | Interactive dashboard: pane table, selected pane's screen, a line to type into it, a button to open a new pane |
 | `send TARGET TEXT` | Paste text into a pane (`--enter`, `--wait SECS` to wait for the agent to settle) |
 | `key TARGET KEYS...` | Press keys, e.g. `enter ctrl+c up shift+tab` |
 | `screen TARGET` | Print what a pane shows (`--format text|html|vt`, `--lines N`) |
@@ -47,7 +47,8 @@ one terminal.
 ### Dashboard keys
 
 `Tab` moves to the input line, where Enter sends the text to the selected pane. An empty
-Enter presses Enter. `F2` sends Ctrl+C, `F3` Esc, `F4` Shift+Tab, `F1` returns to the
+Enter presses Enter. The `+ New pane` button (or `Ctrl+N`) splits the selected pane and opens a
+new shell to its right, or starts a session with one shell if there are no panes. `F2` sends Ctrl+C, `F3` Esc, `F4` Shift+Tab, `F1` returns to the
 table and `Ctrl+Q` quits.
 
 ## Exit codes
@@ -115,6 +116,7 @@ passes that on.
   and it isn't a live terminal view. Streaming the terminal needs the data WebSocket and
   a terminal emulator, which this doesn't have yet.
 - Remote servers work through SSH only (`--host`). No direct TCP or Tailscale connections.
+- The dashboard can add panes but not close, move or rename them.
 - A connected client has full control of the server. The server has no read-only mode that
   I found, so `watch`, `status` and `notify` are read-only only because they never send input.
 - `send --wait` polls for a new status report, so it only works with programs that report
